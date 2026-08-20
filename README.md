@@ -1,81 +1,102 @@
-belacoder - live video encoder with dynamic bitrate control and [SRT](https://github.com/Haivision/srt) support
-=========
+# Hướng dẫn Cài đặt & Sử dụng Belacoder với Adaptive Resolution & SRT QoS
 
-This is a [gstreamer](https://gstreamer.freedesktop.org/)-based encoder with support for [SRT](https://github.com/Haivision/srt) and dynamic bitrate control depending on the network capacity. This means that if needed, the video bitrate is automatically reduced on-the-fly to match the speed of the network connection. The intended application is live video streaming over bonded 4G modems by using it on a single board computer together with a HDMI capture card and [strla](https://github.com/BELABOX/srtla).
+Tài liệu tổng hợp danh sách các gói phần mềm (Packages) đã cài đặt và hướng dẫn vận hành toàn bộ hệ thống Live Video Encoder với Belacoder, GStreamer, SRT và Adaptive Bitrate / Resolution.
 
-belacoder is developed on an NVIDIA Jetson Nano ([Amazon.com](https://amzn.to/3mt2Coz) / [Amazon.co.uk](https://amzn.to/31IOgJ2) / [NVIDIA](https://developer.nvidia.com/embedded/jetson-nano-developer-kit)), and we provide gstreamer pipelines for using its hardware video encoding. However it can also be used on other platforms as long as the correct gstreamer pipeline is provided.
+---
 
+## 1. Danh sách các gói phụ thuộc (Dependencies & Packages)
 
-Building
---------
+### 1.1. Công cụ biên dịch & Quản lý thư viện
+* `build-essential` (gcc, g++, make, libc-dev)
+* `pkg-config`
+* `cmake`
+* `git`
+* `libssl-dev`
 
-Installing the dependencies on L4T / Ubuntu:
+### 1.2. Thư viện & Plugins GStreamer 1.0
+* `libgstreamer1.0-dev` (Header C GStreamer Core)
+* `libgstreamer-plugins-base1.0-dev` (Header GStreamer AppSink/AppSrc)
+* `gstreamer1.0-plugins-base`
+* `gstreamer1.0-plugins-good` (v4l2src, jpegdec, mpegtsmux, ...)
+* `gstreamer1.0-plugins-bad`
+* `gstreamer1.0-plugins-ugly` (x264enc)
+* `gstreamer1.0-libav` (avdec_h264, avenc_aac)
+* `gstreamer1.0-tools` (gst-launch-1.0, gst-inspect-1.0)
+* `gstreamer1.0-alsa` (alsasrc)
+* `gstreamer1.0-x` (autovideosink / ximagesink)
 
-    sudo apt-get install build-essential git libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev # let me know if I forgot anything
-    sudo apt-get install libsrt-dev # only available in Ubuntu 20.04
+### 1.3. Thư viện SRT (Secure Reliable Transport)
+* `libsrt-openssl-dev` (hoặc `libsrt-dev` / hoặc build từ nguồn https://github.com/BELABOX/srt.git)
 
-    # alternatively, manually installing SRT on older Ubuntu releases
-    git clone https://github.com/BELABOX/srt.git
-    cd srt
-    ./configure --prefix=/usr/local
-    make -j 4
-    sudo make install
-    sudo ldconfig
-    
-Building belacoder:
+### 1.4. Công cụ kiểm thử mạng, Player & Tiện ích
+* `ffmpeg` (ffplay)
+* `iproute2` (Lệnh `sudo tc` quản lý NetEm mô phỏng băng thông & độ trễ)
+* `v4l-utils` (`v4l2-ctl` kiểm tra camera)
+* `alsa-utils` (`arecord` kiểm tra microphone)
 
-    git clone https://github.com/BELABOX/belacoder.git
-    cd belacoder
-    make
+---
 
+## 2. Lệnh Cài Đặt Tất Cả Các Gói Trong 1 Bước
 
-Usage
------
+```bash
+sudo apt update
+sudo apt install -y \
+    build-essential git cmake pkg-config libssl-dev \
+    libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+    gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+    gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
+    gstreamer1.0-libav gstreamer1.0-tools gstreamer1.0-alsa gstreamer1.0-x \
+    libsrt-openssl-dev ffmpeg iproute2 v4l-utils alsa-utils
+```
 
-    Syntax: belacoder PIPELINE_FILE ADDR PORT [options]
+*(Nếu bản OS chưa có `libsrt-openssl-dev`, tự biên dịch SRT từ nguồn:)*
+```bash
+git clone https://github.com/BELABOX/srt.git
+cd srt
+./configure --prefix=/usr/local
+make -j$(nproc)
+sudo make install
+sudo ldconfig
+```
 
-    Options:
-      -d <delay>          Audio-video delay in milliseconds
-      -s <streamid>       SRT stream ID
-      -l <latency>        SRT latency in milliseconds
-      -b <bitrate file>   Bitrate settings file, see below
+---
 
-    Bitrate settings file syntax:
-    MIN BITRATE (bps)
-    MAX BITRATE (bps)
-    ---
-    example for 500 Kbps - 60000 Kbps:
+## 3. Biên Dịch Dự Án Belacoder
 
-        printf "500000\n6000000" > bitrate_file
+```bash
+cd /home/viet/dangviet.xbstation/belacoder
+make
+gcc -O2 srt_receiver_qos.c -o srt_receiver_qos $(pkg-config srt --cflags --libs)
+```
 
-    ---
-    Send SIGHUP to reload the bitrate settings while running.
+---
 
+## 4. Các Tính Năng Đã Tối Ưu & Nâng Cấp
 
-Where:
+1. **Adaptive Resolution Scaling (720p $\leftrightarrow$ 480p $\leftrightarrow$ 360p $\leftrightarrow$ 240p):**
+   - Tự động hạ độ phân giải khi mạng yếu / nghẽn.
+   - Khi mạng mạnh lại: Kích hoạt **Fast Recovery** tăng tốc leo lại `720p` chỉ trong `1.5 - 2 giây`.
+2. **Log thông tin đổi độ phân giải màu xanh lá cây (`\033[1;32m`):**
+   - Hiển thị trực tiếp trên Terminal với chi tiết: Độ phân giải, Bitrate, RTT và Băng thông đo được.
+3. **Công cụ giám sát chất lượng mạng SRT QoS (`srt_receiver_qos`):**
+   - Đo RTT, Băng thông ước tính, Tỷ lệ mất gói (Loss Rate), Số gói bị drop trễ và gợi ý Latency tối ưu.
+4. **Script khởi chạy 1 lệnh (`run_stream.sh`):**
+   - Đặt tại `dangviet.xbstation/codegen/run_stream.sh`.
+   - Tự động bật đồng thời SRT Receiver + ffplay và Belacoder Sender trong 1 Terminal duy nhất.
+5. **Script kiểm thử mạng chuẩn Belacoder (`belacoder_network_test.sh`):**
+   - Đặt tại `dangviet.xbstation/codegen/belacoder_network_test.sh`.
+   - Giả lập 5 giai đoạn mạng từ siêu mạnh $\rightarrow$ 4G yếu $\rightarrow$ Nghẽn nặng $\rightarrow$ 3G yếu $\rightarrow$ Phục hồi.
 
-* `PIPELINE_FILE` is a text file containing the gstreamer pipeline to use. See the `pipeline` directory for ready-made pipelines.
-* `ADDR` is the hostname or IP address of the SRT listener to stream to (only applicable when the gstreamer sink is `appsink name=appsink`)
-* `PORT` is the port of the SRT listener to stream to (only applicable when the gstreamer sink is `appsink name=appsink`)
-* `-d <delay>` is the optional delay in milliseconds to add to the audio stream relative to the video (when using the gstreamer pipelines supplied with belacoder)
-* `-b <bitrate file>` is an optional argument for setting the minimum and maximum **video** bitrate (when using the gstreamer pipelines supplied with belacoder). These settings are reloaded from the file and applied when a SIGHUP signal is received.
+---
 
+## 5. Hướng Dẫn Vận Hành
 
-Gstreamer pipelines
--------------------
+### Chạy hệ thống phát & nhận stream:
+```bash
+/home/viet/dangviet.xbstation/codegen/run_stream.sh 5000 800
+```
 
-The gstreamer pipelines are available in the `pipeline` directory, organised in machine-specific directories (for pipelines using hardware-accelerated features) or `generic` (for software-only pipelines). The filename format is `CODEC_CAPTUREDEV_[RES[FPS]]`:
-
-* `CODEC` is `h265` or `h264` (for system-specific hw encoders), or `x264_superfast` / `x264_veryfast` for x264 software encoding
-* `CAPTUREDEV` is either `camlink` for Elgato Cam Link 4K ([Amazon.com](https://amzn.to/2Hx3tFM) / [Amazon.co.uk](https://amzn.to/3jp32us)) or other uncompressed YUY2 capture cards or `v4l_mjpeg` for low cost USB2.0 MJPEG capture cards ([Amazon.com](https://amzn.to/31VOTyS) / [Amazon.co.uk](https://amzn.to/3mwlNxU))
-* `RES` can be blank - capturing at the highest available resolution, `720p`, `1080p`, `1440p`, or `4k_2160p`
-* `FPS` can be blank - capturing at the highest available refresh rate, `29.97`, or `30` FPS
-
-Note that to encode 4k / 2160p video captured by a camlink you must specifically use `h265_camlink_4k_2160p` rather than `h265_camlink`, as the `preset-level` quality setting of the encoder must be set to a lower value to allow the encoder to maintain 30 FPS in all conditions.
-
-Please check the supplied pipelines for examples. Here are a few unorganised tips & pointers:
-
-* belacoder will work with arbitrary gstreamer pipelines as long as they're valid, however for dynamic bitrate control the video encoder **must** have `name=venc_bps` or `name=venc_kbps` and it must have a `bitrate` property changeable in the running state; the sink **must** be `appsink name=appsink`, which will stream to the SRT IP and port specified as command line arguments
-* If a `textoverlay` element with `name=overlay` is specificed, then it will be dynamically updated to show the current bitrate
-* `identity name=a_delay signal-handoffs=TRUE` and `identity name=v_delay signal-handoffs=TRUE` elements can be used to adjust the PTS (presentation timestamp) of the audio and video streams respectively by `DELAY` milliseconds. Use them to synchronise the audio and video if needed (e.g. audio delay of around 900 for a Gopro Hero7 with stabilisation enabled)
-* The Jetson Nano hardware encoders seem biased towards allocating most of the bitrate budget to I-frames, while heavily compressing P-frames, especially on lower bitrates. This can heavily affect image quality when most of the image is moving and this is why we limit the quantization range in our pipelines using `qp-range`. This range makes a big improvement over the defaults, however in some cases results can probably be further improved with different parameters.
+### Chạy giả lập mạng biến thiên để kiểm tra:
+```bash
+sudo /home/viet/dangviet.xbstation/codegen/belacoder_network_test.sh
+```
