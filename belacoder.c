@@ -70,9 +70,12 @@
 
 static GstPipeline *gst_pipeline = NULL;
 GMainLoop *loop;
-GstElement *encoder, *overlay;
+GstElement *encoder, *overlay, *scaler_caps;
 SRTSOCKET sock = -1;
 int quit = 0;
+
+int cur_width = 1280;
+int cur_height = 720;
 
 int enc_bitrate_div = 1;
 
@@ -101,6 +104,10 @@ void stop() {
     alarm(3);
     g_main_loop_quit(loop);
   }
+}
+
+void cb_signal_stop(int signum) {
+  stop();
 }
 
 /*
@@ -177,6 +184,10 @@ ret_err:
   return -2;
 }
 
+void cb_sighup(int signum) {
+  read_bitrate_file();
+}
+
 #define RTT_TO_BS(rtt) ((throughput / 8) * (rtt) / srt_pkt_size)
 void update_bitrate(SRT_TRACEBSTATS *stats, uint64_t ctime) {
   /*
@@ -223,9 +234,9 @@ void update_bitrate(SRT_TRACEBSTATS *stats, uint64_t ctime) {
   prev_rtt = rtt;
 
   // Update the minimum RTT
-  static double rtt_min = 200.0;
-  rtt_min *= 1.001;
-  if (rtt != 100 && rtt < rtt_min && rtt_avg_delta < 1.0) {
+  static double rtt_min = 20.0;
+  rtt_min = rtt_min * 0.995 + (double)rtt * 0.005;
+  if (rtt < rtt_min) {
     rtt_min = rtt;
   }
 
@@ -261,30 +272,42 @@ void update_bitrate(SRT_TRACEBSTATS *stats, uint64_t ctime) {
   int rtt_th_min = rtt_min + max(1, rtt_jitter*2);
 
 
-  if (bitrate > min_bitrate && (rtt >= (srt_latency / 3) || bs > bs_th3)) {
+  // Dynamic rate limit based on SRT measured bandwidth
+  double bw_mbps = stats->mbpsBandwidth;
+  if (bw_mbps > 0.1 && bw_mbps < 100.0) {
+    int safe_bw_br = (int)(bw_mbps * 0.75 * 1000.0 * 1000.0);
+    if (bitrate > safe_bw_br && safe_bw_br >= min_bitrate) {
+      bitrate = safe_bw_br;
+    }
+  }
+
+  if (bitrate > min_bitrate && (rtt >= (srt_latency / 3) || bs > bs_th3 || rtt >= 220)) {
     bitrate = min_bitrate;
     next_bitrate_decr = ctime + BITRATE_DECR_INT;
 
   } else if (ctime > next_bitrate_decr &&
-      (rtt > (srt_latency / 5) || bs > bs_th2)) {
-    bitrate -= BITRATE_DECR_MIN + bitrate/BITRATE_DECR_SCALE;
-    next_bitrate_decr = ctime + BITRATE_DECR_FAST_INT;
+      (rtt > (srt_latency / 5) || bs > bs_th2 || rtt >= 120)) {
+    bitrate = min(bitrate, 850 * 1000);
+    bitrate -= max(200*1000, bitrate * 25 / 100);
+    next_bitrate_decr = ctime + 150;
 
   } else if (ctime > next_bitrate_decr &&
-             (rtt > rtt_th_max || bs > bs_th1)) {
-    bitrate -= BITRATE_DECR_MIN;
+             (rtt > rtt_th_max || bs > bs_th1 || rtt >= 50)) {
+    bitrate = min(bitrate, 1750 * 1000);
+    bitrate -= max(150*1000, bitrate * 15 / 100);
     next_bitrate_decr = ctime + BITRATE_DECR_INT;
 
   } else if (ctime > next_bitrate_incr &&
-             rtt < rtt_th_min && rtt_avg_delta < 0.01) {
-    bitrate += BITRATE_INCR_MIN + bitrate / BITRATE_INCR_SCALE;
-    next_bitrate_incr = ctime + BITRATE_INCR_INT;
+             rtt < 45 && bs <= bs_th1 && rtt < rtt_th_max) {
+    // Fast ramp-up when network recovers (reaches 720p in ~1.5s)
+    bitrate += max(300*1000, bitrate * 25 / 100);
+    next_bitrate_incr = ctime + 200;
   }
 
   bitrate = min_max(bitrate, min_bitrate, max_bitrate);
 
-  // round the bitrate we set to 100 kbps
-  int rounded_br = bitrate / (100*1000) * (100*1000);
+  // round the bitrate we set to 50 kbps for finer granularity
+  int rounded_br = bitrate / (50*1000) * (50*1000);
 
   update_overlay(rounded_br, throughput, rtt, rtt_th_min, rtt_th_max, bs, bs_th1, bs_th2, bs_th3);
 
@@ -293,11 +316,47 @@ void update_bitrate(SRT_TRACEBSTATS *stats, uint64_t ctime) {
 
     g_object_set (G_OBJECT(encoder), "bitrate", rounded_br / enc_bitrate_div, NULL);
 
+    if (GST_IS_ELEMENT(scaler_caps)) {
+      int target_w = 1280, target_h = 720;
+      char quality_label[16] = "720p";
+
+      if (rounded_br <= 450 * 1000 || rtt >= 220) {
+        target_w = 426;
+        target_h = 240;
+        snprintf(quality_label, sizeof(quality_label), "240p");
+      } else if (rounded_br <= 950 * 1000 || rtt >= 120) {
+        target_w = 640;
+        target_h = 360;
+        snprintf(quality_label, sizeof(quality_label), "360p");
+      } else if (rounded_br <= 2000 * 1000 || rtt >= 50) {
+        target_w = 854;
+        target_h = 480;
+        snprintf(quality_label, sizeof(quality_label), "480p");
+      } else {
+        target_w = 1280;
+        target_h = 720;
+        snprintf(quality_label, sizeof(quality_label), "720p");
+      }
+
+      if (target_w != cur_width || target_h != cur_height) {
+        cur_width = target_w;
+        cur_height = target_h;
+        char caps_str[128];
+        snprintf(caps_str, sizeof(caps_str), "video/x-raw,width=%d,height=%d", cur_width, cur_height);
+        GstCaps *caps = gst_caps_from_string(caps_str);
+        g_object_set(G_OBJECT(scaler_caps), "caps", caps, NULL);
+        gst_caps_unref(caps);
+        // Print in bright green ANSI color (\033[1;32m)
+        fprintf(stderr, "\033[1;32m>> [Adaptive Resolution] Mạng biến đổi -> Đã chuyển sang %s (%dx%d) @ %d kbps [RTT: %d ms, BW: %.2f Mbps]\033[0m\n",
+                quality_label, cur_width, cur_height, rounded_br / 1000, rtt, bw_mbps);
+      }
+    }
+
     debug("set bitrate to %d, internal value %d\n", rounded_br, cur_bitrate);
   }
 }
 
-gboolean connection_housekeeping() {
+gboolean connection_housekeeping(gpointer user_data) {
   uint64_t ctime = getms();
   static uint64_t prev_ack_ts = 0;
   static uint64_t prev_ack_count = 0;
@@ -660,7 +719,7 @@ int main(int argc, char** argv) {
   }
   cur_bitrate = max_bitrate;
   fprintf(stderr, "Max bitrate: %d\n", max_bitrate);
-  signal(SIGHUP, (__sighandler_t)read_bitrate_file);
+  signal(SIGHUP, cb_sighup);
 
   encoder = gst_bin_get_by_name(GST_BIN(gst_pipeline), "venc_bps");
   if (!GST_IS_ELEMENT(encoder)) {
@@ -675,6 +734,12 @@ int main(int argc, char** argv) {
     encoder = NULL;
   }
 
+
+  // Optional dynamic resolution scaler
+  scaler_caps = gst_bin_get_by_name(GST_BIN(gst_pipeline), "scaler_caps");
+  if (GST_IS_ELEMENT(scaler_caps)) {
+    fprintf(stderr, "Adaptive Resolution Scaling: ENABLED (720p <-> 480p <-> 360p)\n");
+  }
 
   // Optional bitrate overlay
   overlay = gst_bin_get_by_name(GST_BIN(gst_pipeline), "overlay");
@@ -761,8 +826,8 @@ int main(int argc, char** argv) {
     can restart it if needed, e.g. belaUI
   */
   loop = g_main_loop_new (NULL, FALSE);
-  signal(SIGTERM, stop);
-  signal(SIGINT, stop);
+  signal(SIGTERM, cb_signal_stop);
+  signal(SIGINT, cb_signal_stop);
   signal(SIGALRM, cb_sigalarm);
   g_timeout_add(2000, stall_check, NULL); // check every second
 

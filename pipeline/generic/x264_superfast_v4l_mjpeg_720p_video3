@@ -1,0 +1,11 @@
+v4l2src device=/dev/video3 do-timestamp=true ! 
+identity name=v_delay signal-handoffs=TRUE ! 
+image/jpeg,width=1280,height=720,framerate=30/1 ! jpegparse ! jpegdec ! 
+videoscale ! 
+capsfilter name=scaler_caps caps="video/x-raw,width=1280,height=720" ! 
+textoverlay text='' valignment=top halignment=right font-desc="Monospace, 5" name=overlay ! 
+videoconvert ! 
+x264enc tune=zerolatency speed-preset=2 bframes=0 key-int-max=30 byte-stream=true name=venc_kbps ! 
+h264parse config-interval=-1 ! 
+mpegtsmux ! 
+appsink name=appsink sync=false
